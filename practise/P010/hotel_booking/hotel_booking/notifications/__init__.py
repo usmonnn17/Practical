@@ -18,8 +18,20 @@ class Confirmation:
     total_price: float
 
 
+@dataclass(frozen=True)
+class NotificationCounts:
+    queued: int = 0
+    sent: int = 0
+    dropped: int = 0
+    failed: int = 0
+
+
 class Notifier(Protocol):
     def send(self, confirmation: Confirmation) -> None: ...
 
 
-__all__ = ["Confirmation", "Notifier"]
+class NotificationMetrics(Protocol):
+    def counts(self) -> NotificationCounts: ...
+
+
+__all__ = ["Confirmation", "NotificationCounts", "NotificationMetrics", "Notifier"]

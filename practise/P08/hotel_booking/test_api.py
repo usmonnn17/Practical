@@ -1,18 +1,35 @@
 from __future__ import annotations
 
+import threading
+import time
 import unittest
 
 from fastapi.testclient import TestClient
 
-from hotel_booking.api import QueryCounter, create_app
+from hotel_booking.api import (
+    CountingReservationStore,
+    CountingRoomCatalog,
+    QueryCounter,
+    create_app,
+)
 from hotel_booking.api_cache import InMemoryAvailabilityCache
-from hotel_booking.notifications.internal import EmailSender
+from hotel_booking.notifications.internal import (
+    EmailSender,
+    QueuedNotifier,
+    SlowNotifier,
+)
 from hotel_booking.payments.internal import SimulatedPaymentGateway
-from hotel_booking.reservations import BookingService
+from hotel_booking.reservations import BookingService, OverlapRejected, Reservation
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room, RoomType
 from hotel_booking.rooms.internal import InMemoryRoomCatalog
-from main import CountingReservationStore, CountingRoomCatalog
+
+
+class AlwaysOverlapStore(InMemoryReservationStore):
+    """Simulates PostgreSQL raising ExclusionViolation on save_reservation."""
+
+    def save_reservation(self, reservation: Reservation) -> None:
+        raise OverlapRejected("Simulated exclusion constraint violation")
 
 
 class TestHotelBookingApi(unittest.TestCase):
@@ -24,16 +41,18 @@ class TestHotelBookingApi(unittest.TestCase):
         raw_rooms.add_room(Room("R9", RoomType.SINGLE, 80.0))
 
         self.cache = InMemoryAvailabilityCache(ttl_seconds=30)
-        service = BookingService(
+        self.service = BookingService(
             rooms=CountingRoomCatalog(raw_rooms, self.counter),
             store=CountingReservationStore(InMemoryReservationStore(), self.counter),
             notifier=EmailSender(),
             payments=SimulatedPaymentGateway(),
         )
         self.counter.db_queries = 0
-        self.client = TestClient(create_app(service, cache=self.cache, counter=self.counter))
+        self.client = TestClient(
+            create_app(self.service, cache=self.cache, counter=self.counter)
+        )
 
-    # 1. Search returns 200 with limit & after pagination
+    # 1. P07 — Search returns 200 with limit & after pagination
     def test_search_available_rooms_returns_200(self) -> None:
         res = self.client.get(
             "/rooms/available",
@@ -57,7 +76,7 @@ class TestHotelBookingApi(unittest.TestCase):
         self.assertEqual([r["room_number"] for r in page2.json()["rooms"]], ["R9"])
         self.assertIsNone(page2.json()["next_after"])
 
-    # 2. Book returns 201, overlapping clash returns 409
+    # 2. P07 — Book returns 201, overlapping clash returns 409
     def test_book_returns_201_then_clash_returns_409(self) -> None:
         maya = {
             "room_number": "R7",
@@ -83,7 +102,7 @@ class TestHotelBookingApi(unittest.TestCase):
         r2 = self.client.post("/reservations", json=omar)
         self.assertEqual(r2.status_code, 409)
 
-    # 3. Wrong dates return 400
+    # 3. P07 — Wrong dates return 400
     def test_wrong_dates_return_400(self) -> None:
         search_res = self.client.get(
             "/rooms/available",
@@ -104,7 +123,7 @@ class TestHotelBookingApi(unittest.TestCase):
         )
         self.assertEqual(book_res.status_code, 400)
 
-    # 4. Cancel returns 204, second cancel returns 404
+    # 4. P07 — Cancel returns 204, second cancel returns 404
     def test_cancel_returns_204_then_404(self) -> None:
         created = self.client.post(
             "/reservations",
@@ -127,13 +146,19 @@ class TestHotelBookingApi(unittest.TestCase):
 
     # 5. P08 — Repeat search hits cache without extra DB queries
     def test_repeat_search_hits_cache_and_skips_db(self) -> None:
-        self.client.get("/rooms/available", params={"check_in": "2026-11-12", "check_out": "2026-11-14"})
-        self.client.get("/rooms/available", params={"check_in": "2026-11-12", "check_out": "2026-11-14"})
+        self.client.get(
+            "/rooms/available",
+            params={"check_in": "2026-11-12", "check_out": "2026-11-14"},
+        )
+        self.client.get(
+            "/rooms/available",
+            params={"check_in": "2026-11-12", "check_out": "2026-11-14"},
+        )
 
         stats = self.client.get("/stats").json()
         self.assertEqual(stats["cache_misses"], 1)
         self.assertEqual(stats["cache_hits"], 1)
-        self.assertEqual(stats["db_queries"], 2)  # list_rooms + list_reservations once
+        self.assertEqual(stats["db_queries"], 2)
 
     # 6. P08 — POST reserve and DELETE cancel invalidate the cache version
     def test_reserve_and_cancel_invalidate_cache(self) -> None:
@@ -168,6 +193,5 @@ class TestHotelBookingApi(unittest.TestCase):
         after_cancel = self.client.get("/rooms/available", params=params).json()
         self.assertIn("R7", [r["room_number"] for r in after_cancel["rooms"]])
 
-
-if __name__ == "__main__":
+if __name__ ==  "__main__":
     unittest.main()
